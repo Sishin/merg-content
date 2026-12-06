@@ -1,0 +1,71 @@
+# Copies the published content to Cloudflare R2, which serves it at cdn.merg.life.
+# Lives in Sishin/merg-content on the gh-pages branch, at .github/workflows/sync-to-r2.yml.
+# Every publish from the dashboard is a push to gh-pages, so it runs after each publish.
+#
+# Repository secrets (Settings → Secrets and variables → Actions):
+#   R2_ACCOUNT_ID         Cloudflare account ID
+#   R2_ACCESS_KEY_ID      R2 API token: Access Key ID (Object Read & Write, this bucket only)
+#   R2_SECRET_ACCESS_KEY  R2 API token: Secret Access Key
+#   R2_BUCKET             bucket name, e.g. merg-content
+name: Sync to R2
+
+on:
+  push:
+    branches: [gh-pages]
+  workflow_dispatch:
+
+# One sync at a time; a newer publish waits for the running one rather than racing it.
+concurrency:
+  group: sync-to-r2
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      BUCKET: s3://${{ secrets.R2_BUCKET }}
+      # The files the dashboard rewrites in place; everything else is content-addressed or versioned.
+      MUTABLE: manifest.bin publish-index.bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      # 1. Versioned / hashed files (assets, fonts, templates/*.vN, thumbs, manifests/<date>): never change once written.
+      #    Uploaded first, so the new manifest never points at a file that isn't there yet.
+      #    No --delete: an app still holding an older manifest can keep fetching what it points at.
+      #    --size-only: a fresh checkout gives every file a new date, which would otherwise re-upload all of it.
+      - name: Upload immutable files
+        run: |
+          aws s3 sync . "$BUCKET" --endpoint-url "$ENDPOINT" --only-show-errors --size-only \
+            --exclude ".git/*" --exclude ".github/*" --exclude "t/*" \
+            --exclude "manifest.bin" --exclude "publish-index.bin" \
+            --cache-control "public, max-age=31536000, immutable"
+
+      # 2. Share pages (t/<template>.html) can be republished under the same name.
+      - name: Upload share pages
+        run: |
+          if [ -d t ]; then
+            aws s3 cp t "$BUCKET/t" --recursive --endpoint-url "$ENDPOINT" --only-show-errors \
+              --content-type "text/html; charset=utf-8" \
+              --cache-control "public, max-age=300"
+          fi
+
+      # 3. The manifest last: once it is live, everything it points at is already there.
+      #    Short cache so phones see a new publish within a minute.
+      - name: Upload manifest
+        run: |
+          for f in $MUTABLE; do
+            [ -f "$f" ] || continue
+            aws s3 cp "$f" "$BUCKET/$f" --endpoint-url "$ENDPOINT" --only-show-errors \
+              --content-type "application/octet-stream" \
+              --cache-control "public, max-age=60, must-revalidate"
+          done
